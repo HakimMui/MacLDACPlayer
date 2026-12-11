@@ -61,6 +61,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 </plist>
 EOF
 
+# Bundle all non-system dylibs (libusb, ffmpeg, etc.) so the .app is 100% standalone without Homebrew
+echo "==> [3.5/4] Bundling standalone dylibs (libusb + FFmpeg)..."
+python3 "$ROOT_DIR/scripts/bundle_dylibs.py" "$APP_BUNDLE"
+
 # Ad-hoc sign so macOS Gatekeeper / local launch runs smoothly without sandbox
 codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null || true
 
