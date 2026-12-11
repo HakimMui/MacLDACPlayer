@@ -36,14 +36,23 @@ macOS natively limits Bluetooth audio to AAC (~256 kbps) and SBC. **MacLDACPlaye
 
 ## Quick Start
 
+### Option 1: Prebuilt App (Recommended)
+Download the latest standalone `.zip` from [Releases](https://github.com/HakimMui/MacLDACPlayer/releases) (no Homebrew required), move `MacLDACPlayer.app` to `/Applications`, and run once if Gatekeeper blocks it:
+
 ```bash
-# 1. Install dependencies (Homebrew)
+xattr -cr /Applications/MacLDACPlayer.app
+```
+
+### Option 2: Build from Source
+
+```bash
+# 1. Install build dependencies (Homebrew)
 brew install cmake libusb ffmpeg
 
 # 2. Fetch BTstack, AOSP libldac, and Realtek RTL8761BU firmware
 ./scripts/setup_deps.sh
 
-# 3. Build C Core Engine, CoreAudio HAL Driver, and SwiftUI macOS App
+# 3. Build C Core Engine, CoreAudio HAL Driver, and standalone MacLDACPlayer.app
 ./scripts/build_app.sh
 
 # 4. Launch MacLDACPlayer
@@ -51,10 +60,3 @@ open build/MacLDACPlayer.app
 ```
 
 > To enable macOS **System Audio → LDAC**, open the **System Audio** tab inside the app and click **Install Virtual Output** (installs `MacLDACAudio.driver` into `/Library/Audio/Plug-Ins/HAL/`).
-
----
-
-## Architecture & Reverse Engineering Docs
-
-- Full architecture details, troubleshooting log, and live-verified **Sony WH-1000XM4 MDR v1 RFCOMM protocol table** are documented in [PROJECT_SUMMARY.md](PROJECT_SUMMARY.md).
-- Original architecture blueprint: [macldacplayer_architecture_blueprint.md](macldacplayer_architecture_blueprint.md).
