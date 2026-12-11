@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+ui_macos/.build/
+ui_macos/.swiftpm/
+*.o
+*.a
+*.dylib
+*.driver/
+*.app/
+
+# Third-party dependencies & firmware (fetched via scripts/setup_deps.sh)
+third_party/btstack/
+third_party/ldacBT/
+third_party/realtek_fw/
+
+# macOS & IDE
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Scratch / temporary logs
+gemini-code-*.md
+*.log

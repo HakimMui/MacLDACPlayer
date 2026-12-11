@@ -1,0 +1,4 @@
+module CLDACEngine {
+    header "shim.h"
+    export *
+}
