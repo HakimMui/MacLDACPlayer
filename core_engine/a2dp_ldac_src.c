@@ -91,6 +91,7 @@ typedef struct {
     btstack_timer_source_t telemetry_timer;
     uint64_t stream_start_ns;
     uint64_t total_samples_sent;
+    uint64_t last_packet_tx_ns;
     mach_timebase_info_data_t timebase;
 
     uint64_t packets_sent;
@@ -259,6 +260,14 @@ static void check_abr_and_stalls(uint64_t now) {
 
 static void pacing_timer_handler(btstack_timer_source_t *ts);
 
+static inline uint64_t min_packet_interval_ns(void) {
+    // At 96 kHz (512 samples/pkt), nominal interval is 5.333 ms (187.5 pkt/s).
+    // Cap catch-up speed to at most ~15% faster than nominal (~4.6 ms min gap -> <= ~200 pkt/s burst cap)
+    // so a brief RF hiccup never floods the Realtek RTL8761BU ACL buffer with 1 ms bursts.
+    if (g_ctx.active_sample_rate >= 88200) return 4600000ULL; // 4.6 ms
+    return 4800000ULL;                                        // 4.8 ms
+}
+
 static void schedule_next_pacing_tick(void) {
     if (!g_ctx.streaming || !g_ctx.playing || g_ctx.active_sample_rate == 0) return;
 
@@ -271,10 +280,18 @@ static void schedule_next_pacing_tick(void) {
     uint64_t next_due_ns = g_ctx.stream_start_ns +
         ((g_ctx.total_samples_sent * 1000000000ULL) / (uint64_t)g_ctx.active_sample_rate);
 
+    // Enforce minimum spacing from last transmitted packet to prevent burst flooding
+    if (g_ctx.last_packet_tx_ns != 0) {
+        uint64_t earliest_ns = g_ctx.last_packet_tx_ns + min_packet_interval_ns();
+        if (next_due_ns < earliest_ns) {
+            next_due_ns = earliest_ns;
+        }
+    }
+
     uint32_t delay_ms = 1;
     if (next_due_ns > now) {
         uint64_t diff_ns = next_due_ns - now;
-        delay_ms = (uint32_t)(diff_ns / 1000000ULL);
+        delay_ms = (uint32_t)((diff_ns + 500000ULL) / 1000000ULL);
         if (delay_ms < 1) delay_ms = 1;
         if (delay_ms > 20) delay_ms = 20;
     }
@@ -349,15 +366,21 @@ static void pacing_timer_handler(btstack_timer_source_t *ts) {
     uint64_t elapsed_ns = (now > g_ctx.stream_start_ns) ? (now - g_ctx.stream_start_ns) : 0;
     uint64_t expected_samples = (elapsed_ns * (uint64_t)g_ctx.active_sample_rate) / 1000000000ULL;
 
-    // If stalled by >250ms (e.g. OS sleep or RF stall), re-anchor clock instead of fast-forwarding!
-    if (expected_samples > g_ctx.total_samples_sent + (g_ctx.active_sample_rate / 4)) {
+    // If stalled by >60ms (~11 packets at 96 kHz), smoothly re-anchor clock instead of
+    // machine-gunning a catch-up burst that overflows the Realtek ACL TX buffer!
+    uint64_t max_lag_samples = ((uint64_t)g_ctx.active_sample_rate * 60ULL) / 1000ULL;
+    if (expected_samples > g_ctx.total_samples_sent + max_lag_samples) {
         g_ctx.stream_start_ns = now;
         g_ctx.total_samples_sent = 0;
         expected_samples = 0;
     }
 
-    // Only transmit when wall-clock has reached the scheduled time for the next packet
-    if (g_ctx.total_samples_sent <= expected_samples) {
+    bool spacing_ok = (g_ctx.last_packet_tx_ns == 0) ||
+                      ((now - g_ctx.last_packet_tx_ns) >= min_packet_interval_ns());
+    bool hci_has_room = (g_ctx.hci_packets_in_flight < 6);
+
+    // Only transmit when wall-clock is due, min spacing is respected, and dongle HCI queue has room
+    if (g_ctx.total_samples_sent <= expected_samples && spacing_ok && hci_has_room) {
         if (!g_ctx.packet_ready) {
             encode_until_packet_ready();
         }
@@ -678,6 +701,7 @@ static void a2dp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
             g_ctx.streaming = true;
             g_ctx.stream_start_ns = now_ns();
             g_ctx.total_samples_sent = 0;
+            g_ctx.last_packet_tx_ns = 0;
             g_ctx.hci_packets_in_flight = 0;
             g_ctx.last_nocp_ns = g_ctx.stream_start_ns;
             g_ctx.last_stall_ns = g_ctx.stream_start_ns;
@@ -741,10 +765,12 @@ static void a2dp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
             if (status == ERROR_CODE_SUCCESS) {
                 g_ctx.rtp_timestamp += g_ctx.samples_in_pending_pkt;
                 g_ctx.total_samples_sent += g_ctx.samples_in_pending_pkt;
+                g_ctx.last_packet_tx_ns = now_ns();
                 g_ctx.samples_in_pending_pkt = 0;
                 g_ctx.packet_ready = false;
                 g_ctx.packets_sent++;
                 g_ctx.hci_packets_in_flight++;
+                schedule_next_pacing_tick();
             } else {
                 g_ctx.packets_dropped++;
                 check_abr_and_stalls(now_ns());
