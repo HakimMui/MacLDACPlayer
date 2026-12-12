@@ -139,8 +139,10 @@ static void rebuild_eq_filters_locked(uint32_t fs) {
     atomic_store_explicit(&g_eq_any_active, any, memory_order_release);
 }
 
-// Live System Audio (CoreAudio Process Tap) state
+// Live System Audio (CoreAudio Process Tap / Virtual Driver) state
 static _Atomic bool     g_live_mode = false;
+static _Atomic bool     g_live_priming = false;
+static _Atomic bool     g_live_direct_passthrough = false;
 static SwrContext      *g_live_swr_ctx = NULL;
 static uint8_t         *g_live_out_buf = NULL;
 static uint32_t         g_live_out_buf_cap = 0;
@@ -707,6 +709,23 @@ void audio_decoder_stop(void) {
 
 uint32_t audio_decoder_read_pcm_s32(int32_t *dst_interleaved, uint32_t num_frames) {
     uint32_t req_bytes = num_frames * BYTES_PER_STEREO_S32_FRAME;
+    if (atomic_load_explicit(&g_live_mode, memory_order_relaxed)) {
+        uint32_t sr = atomic_load_explicit(&g_output_sample_rate, memory_order_relaxed);
+        uint32_t prefill_bytes = ((sr > 0 ? sr : 96000u) / 20u) * BYTES_PER_STEREO_S32_FRAME; // 50 ms cushion
+        if (atomic_load_explicit(&g_live_priming, memory_order_relaxed)) {
+            if (rb_used_bytes() < prefill_bytes) {
+                memset(dst_interleaved, 0, req_bytes);
+                return 0;
+            }
+            atomic_store_explicit(&g_live_priming, false, memory_order_relaxed);
+        } else if (rb_used_bytes() < req_bytes) {
+            // Re-prime cleanly instead of emitting rapid 5 ms silence clicks on every packet
+            atomic_store_explicit(&g_live_priming, true, memory_order_relaxed);
+            memset(dst_interleaved, 0, req_bytes);
+            return 0;
+        }
+    }
+
     uint32_t got_bytes = rb_read((uint8_t *)dst_interleaved, req_bytes);
     uint32_t got_frames = got_bytes / BYTES_PER_STEREO_S32_FRAME;
 
@@ -837,11 +856,14 @@ bool audio_decoder_live_start(uint32_t input_sample_rate, uint8_t input_channels
     atomic_store(&g_bit_depth, 24);
     atomic_store(&g_eof, false);
     rb_reset();
+    atomic_store_explicit(&g_live_direct_passthrough, (input_sample_rate == out_sr && input_channels == 2), memory_order_release);
+    atomic_store_explicit(&g_live_priming, true, memory_order_release);
     atomic_store(&g_live_mode, true);
     pthread_mutex_unlock(&g_live_mutex);
 
-    printf("[audio_decoder] Live System Audio Bridge started: %u Hz (%uch FLT) -> %u Hz S32\n",
-           input_sample_rate, input_channels, out_sr);
+    printf("[audio_decoder] Live System Audio Bridge started: %u Hz (%uch FLT) -> %u Hz S32 (direct=%d)\n",
+           input_sample_rate, input_channels, out_sr,
+           (input_sample_rate == out_sr && input_channels == 2) ? 1 : 0);
     return true;
 }
 
@@ -849,20 +871,45 @@ void audio_decoder_live_push_f32(const float *interleaved_f32, uint32_t num_fram
     if (!interleaved_f32 || num_frames == 0) return;
     if (!atomic_load_explicit(&g_live_mode, memory_order_acquire)) return;
 
+    uint32_t out_sr = atomic_load_explicit(&g_output_sample_rate, memory_order_relaxed);
+
+    // 200 ms live buffer ceiling: absorbs brief 2.4 GHz RF hiccups without hard-dropping chunks
+    uint32_t max_live_bytes = ((out_sr > 0 ? out_sr : 96000u) / 5u) * BYTES_PER_STEREO_S32_FRAME;
+    if (rb_used_bytes() > max_live_bytes) {
+        return;
+    }
+
+    // Lock-free direct Float32 -> S32 fast path when input_sr == output_sr (96 kHz Virtual Driver)
+    // Zero mutex contention, zero swr_convert overhead on CoreAudio's real-time IOProc thread!
+    if (atomic_load_explicit(&g_live_direct_passthrough, memory_order_acquire)) {
+        int32_t tmp[512 * 2]; // 512 stereo frames per stack chunk
+        uint32_t offset = 0;
+        while (offset < num_frames) {
+            uint32_t chunk = num_frames - offset;
+            if (chunk > 512u) chunk = 512u;
+            const float *src = interleaved_f32 + (offset * 2u);
+            uint32_t n_samples = chunk * 2u;
+            for (uint32_t i = 0; i < n_samples; i++) {
+                float s = src[i];
+                if (s >= 1.0f) {
+                    tmp[i] = 2147483647;
+                } else if (s <= -1.0f) {
+                    tmp[i] = (-2147483647 - 1);
+                } else {
+                    tmp[i] = (int32_t)(s * 2147483648.0f);
+                }
+            }
+            rb_write((const uint8_t *)tmp, chunk * BYTES_PER_STEREO_S32_FRAME);
+            offset += chunk;
+        }
+        return;
+    }
+
     if (pthread_mutex_trylock(&g_live_mutex) != 0) {
         return; // Avoid blocking CoreAudio real-time IOProc
     }
 
     if (!g_live_swr_ctx || !g_live_out_buf) {
-        pthread_mutex_unlock(&g_live_mutex);
-        return;
-    }
-
-    uint32_t out_sr = atomic_load_explicit(&g_output_sample_rate, memory_order_relaxed);
-
-    // Keep live latency tight (~100 ms ceiling); drop incoming overflow to preserve strict SPSC safety
-    uint32_t max_live_bytes = (out_sr / 10u) * BYTES_PER_STEREO_S32_FRAME;
-    if (rb_used_bytes() > max_live_bytes) {
         pthread_mutex_unlock(&g_live_mutex);
         return;
     }
@@ -881,6 +928,8 @@ void audio_decoder_live_push_f32(const float *interleaved_f32, uint32_t num_fram
 
 void audio_decoder_live_stop(void) {
     if (!atomic_exchange(&g_live_mode, false)) return;
+    atomic_store_explicit(&g_live_direct_passthrough, false, memory_order_release);
+    atomic_store_explicit(&g_live_priming, false, memory_order_release);
     pthread_mutex_lock(&g_live_mutex);
     if (g_live_swr_ctx) {
         swr_free(&g_live_swr_ctx);
@@ -902,9 +951,9 @@ uint32_t audio_decoder_available_frames(void) {
 uint32_t audio_decoder_fill_pct(void) {
     uint32_t used = rb_used_bytes();
     if (atomic_load_explicit(&g_live_mode, memory_order_relaxed)) {
-        // In Live System Audio mode, buffer is capped to 100ms for low latency
+        // In Live System Audio mode, buffer is capped to 200ms
         uint32_t out_sr = atomic_load_explicit(&g_output_sample_rate, memory_order_relaxed);
-        uint32_t live_cap = ((out_sr > 0 ? out_sr : 96000u) / 10u) * BYTES_PER_STEREO_S32_FRAME;
+        uint32_t live_cap = ((out_sr > 0 ? out_sr : 96000u) / 5u) * BYTES_PER_STEREO_S32_FRAME;
         uint32_t pct = (uint32_t)((used * 100ULL) / (live_cap > 0 ? live_cap : 1u));
         return pct > 100u ? 100u : pct;
     }

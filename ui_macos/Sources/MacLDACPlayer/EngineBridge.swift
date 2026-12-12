@@ -546,10 +546,12 @@ final class EngineBridge: ObservableObject {
         }
         systemAudioTap.onPeakLevel = { [weak self] peak in
             let now = CFAbsoluteTimeGetCurrent()
-            guard let self = self, now - self.lastPeakUpdate >= 0.05 else { return }
+            guard let self = self, now - self.lastPeakUpdate >= 0.10 else { return }
             self.lastPeakUpdate = now
             DispatchQueue.main.async {
-                self.livePeakLevel = peak
+                if self.sourceMode == .systemAudio && abs(self.livePeakLevel - peak) >= 0.015 {
+                    self.livePeakLevel = peak
+                }
             }
         }
         do {

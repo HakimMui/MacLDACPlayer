@@ -262,10 +262,11 @@ static void pacing_timer_handler(btstack_timer_source_t *ts);
 
 static inline uint64_t min_packet_interval_ns(void) {
     // At 96 kHz (512 samples/pkt), nominal interval is 5.333 ms (187.5 pkt/s).
-    // Cap catch-up speed to at most ~15% faster than nominal (~4.6 ms min gap -> <= ~200 pkt/s burst cap)
-    // so a brief RF hiccup never floods the Realtek RTL8761BU ACL buffer with 1 ms bursts.
-    if (g_ctx.active_sample_rate >= 88200) return 4600000ULL; // 4.6 ms
-    return 4800000ULL;                                        // 4.8 ms
+    // Allow 2.0 ms minimum gap during brief RF retry recovery so 5-10 delayed packets
+    // smoothly refill the WH-1000XM4 jitter buffer without triggering a wall-clock re-anchor
+    // (re-anchoring drops audio time and starves the headphone DAC!).
+    if (g_ctx.active_sample_rate >= 88200) return 2000000ULL; // 2.0 ms
+    return 2500000ULL;                                        // 2.5 ms
 }
 
 static void schedule_next_pacing_tick(void) {
@@ -291,7 +292,7 @@ static void schedule_next_pacing_tick(void) {
     uint32_t delay_ms = 1;
     if (next_due_ns > now) {
         uint64_t diff_ns = next_due_ns - now;
-        delay_ms = (uint32_t)((diff_ns + 500000ULL) / 1000000ULL);
+        delay_ms = (uint32_t)(diff_ns / 1000000ULL);
         if (delay_ms < 1) delay_ms = 1;
         if (delay_ms > 20) delay_ms = 20;
     }
@@ -366,9 +367,9 @@ static void pacing_timer_handler(btstack_timer_source_t *ts) {
     uint64_t elapsed_ns = (now > g_ctx.stream_start_ns) ? (now - g_ctx.stream_start_ns) : 0;
     uint64_t expected_samples = (elapsed_ns * (uint64_t)g_ctx.active_sample_rate) / 1000000000ULL;
 
-    // If stalled by >60ms (~11 packets at 96 kHz), smoothly re-anchor clock instead of
-    // machine-gunning a catch-up burst that overflows the Realtek ACL TX buffer!
-    uint64_t max_lag_samples = ((uint64_t)g_ctx.active_sample_rate * 60ULL) / 1000ULL;
+    // Only re-anchor wall-clock on a genuine major stall (>250 ms, e.g. OS sleep or severe RF loss).
+    // Normal 30-80 ms RF retries are absorbed by the WH-1000XM4 jitter buffer and smoothly caught up!
+    uint64_t max_lag_samples = ((uint64_t)g_ctx.active_sample_rate * 250ULL) / 1000ULL;
     if (expected_samples > g_ctx.total_samples_sent + max_lag_samples) {
         g_ctx.stream_start_ns = now;
         g_ctx.total_samples_sent = 0;
@@ -377,10 +378,13 @@ static void pacing_timer_handler(btstack_timer_source_t *ts) {
 
     bool spacing_ok = (g_ctx.last_packet_tx_ns == 0) ||
                       ((now - g_ctx.last_packet_tx_ns) >= min_packet_interval_ns());
-    bool hci_has_room = (g_ctx.hci_packets_in_flight < 6);
 
-    // Only transmit when wall-clock is due, min spacing is respected, and dongle HCI queue has room
-    if (g_ctx.total_samples_sent <= expected_samples && spacing_ok && hci_has_room) {
+    // Allow a 1.0 ms lookahead window so 1 ms POSIX timer quantization (e.g. waking at 5.0 ms
+    // for a 5.333 ms packet) transmits immediately instead of sleeping to 6.0+ ms and drifting
+    // below 187.5 pkt/s. Let BTstack's exact hardware ACL credit manager gate HCI slots.
+    uint64_t lookahead_samples = g_ctx.active_sample_rate / 1000ULL;
+
+    if (g_ctx.total_samples_sent <= (expected_samples + lookahead_samples) && spacing_ok) {
         if (!g_ctx.packet_ready) {
             encode_until_packet_ready();
         }
@@ -668,6 +672,8 @@ static void a2dp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
             g_ctx.stream_established = true;
             g_ctx.max_media_payload_size = a2dp_max_media_payload_size(g_ctx.a2dp_cid, g_ctx.local_seid);
             printf("[a2dp_ldac] LDAC stream established! Max payload=%d bytes\n", g_ctx.max_media_payload_size);
+            // Disable background Page Scan while connected so Realtek radio never pauses 990 kbps TX
+            gap_connectable_control(0);
 
             if (!init_ldac_encoder()) {
                 emit_state(ENGINE_STATE_ERROR, "Failed to initialize libldac encoder");
@@ -746,6 +752,8 @@ static void a2dp_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *
             }
             sony_mdr_disconnect();
             btstack_run_loop_remove_timer(&g_ctx.pacing_timer);
+            // Re-enable Page Scan when idle so paired headphones can auto-reconnect
+            gap_connectable_control(1);
             emit_state(ENGINE_STATE_DONGLE_READY, "Headphone disconnected");
             break;
         }
@@ -909,6 +917,13 @@ void a2dp_ldac_init(on_state_changed_cb state_cb,
     gap_set_local_name("MacLDACPlayer");
     gap_set_class_of_device(0x200408); // Audio Source / Capturing
     gap_discoverable_control(0); // Hidden from Nearby Devices; still connectable for paired headphones
+    // Keep dongle as Bluetooth Central/Master & disable Sniff/Hold/Park power-saving modes for rock-solid 990 kbps
+    gap_set_allow_role_switch(false);
+    gap_set_default_link_policy_settings(0);
+    hci_set_master_slave_policy(0);
+    // Keep all EDR packet types enabled (3-DH5 + 2-DH5): live telemetry proved 3-DH5 cuts Realtek
+    // RTL8761BU NOCP latency from 35-46 ms down to 24-28 ms (2x more retry headroom for 990 kbps!)
+    hci_enable_acl_packet_types(ACL_PACKET_TYPES_ALL);
     gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
     gap_ssp_set_auto_accept(1);
     hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);

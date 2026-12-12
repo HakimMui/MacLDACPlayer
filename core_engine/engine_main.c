@@ -10,6 +10,9 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 
 #include "btstack.h"
 #include "btstack_run_loop_posix.h"
@@ -131,9 +134,31 @@ static void post_bt_cmd(bt_cmd_type_t type, const char *mac, ldac_quality_t qual
     btstack_run_loop_execute_on_main_thread(&cmd->reg);
 }
 
+static void promote_thread_realtime(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    double ns_to_abs = (double)tb.denom / (double)tb.numer;
+
+    thread_time_constraint_policy_data_t policy;
+    policy.period      = (uint32_t)(5333333.0 * ns_to_abs); // 5.333 ms (96 kHz LDAC cadence)
+    policy.computation = (uint32_t)(1000000.0 * ns_to_abs); // 1.0 ms
+    policy.constraint  = (uint32_t)(2500000.0 * ns_to_abs); // 2.5 ms max wake deadline
+    policy.preemptible = 1;
+
+    kern_return_t kr = thread_policy_set(
+        mach_thread_self(),
+        THREAD_TIME_CONSTRAINT_POLICY,
+        (thread_policy_t)&policy,
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "[engine] Warning: RT thread policy returned %d\n", kr);
+    }
+}
+
 static void *btstack_thread_func(void *arg) {
     (void)arg;
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    promote_thread_realtime();
 
     btstack_memory_init();
     btstack_run_loop_init(btstack_run_loop_posix_get_instance());
